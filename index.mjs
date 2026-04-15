@@ -11,6 +11,8 @@ import pg from "pg";
 import { dirname } from "path";
 import { fileURLToPath } from "url";
 import cors from "cors";
+import bcrypt from "bcrypt";
+import jwt from "jsonwebtoken";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -33,6 +35,27 @@ const pool = new pg.Pool({
 
 const app = new express();
 app.use(cors());
+app.use(express.json());
+
+const SECRET = "chai_secret";
+
+const authMiddleware = (req, res, next) => {
+  const authHeader = req.headers.authorization;
+
+  if (!authHeader) {
+    return res.send({ error: "No token provided" });
+  }
+
+  const token = authHeader.split(" ")[1];
+
+  try {
+    const decoded = jwt.verify(token, SECRET);
+    req.user = decoded; 
+    next();
+  } catch {
+    res.send({ error: "Invalid token" });
+  }
+};
 
 app.get("/", (req, res) => {
   res.sendFile(__dirname + "/index.html");
@@ -41,6 +64,94 @@ app.get("/", (req, res) => {
 app.get("/seats", async (req, res) => {
   const result = await pool.query("select * from seats"); // equivalent to Seats.find() in mongoose
   res.send(result.rows);
+});
+
+// REGISTER
+app.post("/auth/register", async (req, res) => {
+  const { name, email, password } = req.body;
+
+  try {
+    const hashedPassword = await bcrypt.hash(password, 10);
+
+    await pool.query(
+      "INSERT INTO users (name, email, password) VALUES ($1, $2, $3)",
+      [name, email, hashedPassword]
+    );
+
+    res.send({ message: "User registered successfully" });
+  } catch {
+    res.send({ error: "User already exists" });
+  }
+});
+
+
+// LOGIN
+
+app.post("/auth/login", async (req, res) => {
+  const { email, password } = req.body;
+
+  const result = await pool.query(
+    "SELECT * FROM users WHERE email = $1",
+    [email]
+  );
+
+  if (result.rowCount === 0) {
+    return res.send({ error: "User not found" });
+  }
+
+  const user = result.rows[0];
+
+  const isMatch = await bcrypt.compare(password, user.password);
+
+  if (!isMatch) {
+    return res.send({ error: "Invalid password" });
+  }
+
+  const token = jwt.sign(
+    { id: user.id, name: user.name, email: user.email },
+    SECRET
+  );
+
+  res.send({ token });
+});
+
+app.get("/me", authMiddleware, (req, res) => {
+  res.send(req.user);
+});
+
+app.put("/book/:id", authMiddleware, async (req, res) => {
+  try {
+    const id = req.params.id;
+    const user = req.user;
+
+    const conn = await pool.connect();
+
+    await conn.query("BEGIN");
+
+    const result = await conn.query(
+      "SELECT * FROM seats WHERE id = $1 AND isbooked = 0 FOR UPDATE",
+      [id]
+    );
+
+    if (result.rowCount === 0) {
+      await conn.query("ROLLBACK");
+      return res.send({ error: "Seat already booked" });
+    }
+
+    await conn.query(
+      "UPDATE seats SET isbooked = 1, name = $2, user_id = $3 WHERE id = $1",
+      [id, user.name, user.id]
+    );
+
+    await conn.query("COMMIT");
+
+    conn.release();
+
+    res.send({ message: "Seat booked successfully" });
+  } catch (err) {
+    console.log(err);
+    res.send({ error: "Booking failed" });
+  }
 });
 
 //book a seat give the seatId and your name
